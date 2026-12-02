@@ -14,6 +14,8 @@ class Settings(BaseSettings):
     per_page: int = 100
     refresh_interval_minutes: int = 15
     liveness_batch_size: int = 200
+    max_pages: int = 5
+    page_delay_seconds: float = 5
     hh_user_agent: str = "VacancyParser/1.0 (your-real-email@yourdomain.com)"
 
 

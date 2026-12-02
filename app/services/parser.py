@@ -1,3 +1,4 @@
+import asyncio
 import html as html_lib
 import json
 import logging
@@ -13,13 +14,14 @@ from app.services.hh_client import HHClient
 
 logger = logging.getLogger(__name__)
 
+EXPECTED_PAGE_SIZE = 50
+
 
 def _extract_initial_state(html_text: str) -> dict | None:
     soup = BeautifulSoup(html_text, "html.parser")
     template = soup.find("template", attrs={"id": "HH-Lux-InitialState"})
     if not template:
         return None
-
     raw = template.text.strip()
     for candidate in (raw, html_lib.unescape(raw)):
         try:
@@ -31,11 +33,8 @@ def _extract_initial_state(html_text: str) -> dict | None:
 
 def _find_vacancies(data: dict) -> list[dict]:
     vsr = data.get("vacancySearchResult")
-    if isinstance(vsr, dict):
-        vacancies = vsr.get("vacancies")
-        if isinstance(vacancies, list):
-            return vacancies
-
+    if isinstance(vsr, dict) and isinstance(vsr.get("vacancies"), list):
+        return vsr["vacancies"]
     if isinstance(data.get("vacancies"), list):
         return data["vacancies"]
 
@@ -43,10 +42,7 @@ def _find_vacancies(data: dict) -> list[dict]:
         if isinstance(node, dict):
             for key, value in node.items():
                 if key == "vacancies" and isinstance(value, list):
-                    if any(
-                        isinstance(v, dict) and v.get("vacancyId")
-                        for v in value
-                    ):
+                    if any(isinstance(v, dict) and v.get("vacancyId") for v in value):
                         return value
                 found = walk(value)
                 if found is not None:
@@ -61,29 +57,10 @@ def _find_vacancies(data: dict) -> list[dict]:
     return walk(data) or []
 
 
-async def parse_and_upsert(db: AsyncSession, hh: HHClient) -> int:
-    html_text = await hh.search_vacancies_html(
-        text=settings.search_query,
-        area=settings.area,
-        page=0,
-    )
-
-    data = _extract_initial_state(html_text)
-    if data is None:
-        logger.warning(
-            "Не удалось извлечь HH-Lux-InitialState — "
-            "возможно, сработала защита от ботов или изменилась вёрстка"
-        )
-        return 0
-
-    vacancies_data = _find_vacancies(data)
-    if not vacancies_data:
-        logger.warning("В initial state не найдено ни одной вакансии")
-        return 0
-
-    now = datetime.now(timezone.utc)
+async def _upsert_batch(
+    db: AsyncSession, vacancies_data: list[dict], now: datetime
+) -> int:
     processed = 0
-
     for item in vacancies_data:
         external_id = item.get("vacancyId")
         if not external_id:
@@ -98,7 +75,7 @@ async def parse_and_upsert(db: AsyncSession, hh: HHClient) -> int:
 
         company = (item.get("company") or {}).get("name")
         area_name = (item.get("area") or {}).get("name")
-        url = "https://hh.ru/vacancy/{}".format(external_id)
+        url = f"https://hh.ru/vacancy/{external_id}"
 
         if existing:
             existing.title = item.get("name", existing.title)
@@ -120,6 +97,57 @@ async def parse_and_upsert(db: AsyncSession, hh: HHClient) -> int:
                 )
             )
         processed += 1
-
-    await db.flush()
     return processed
+
+
+async def parse_and_upsert(db: AsyncSession, hh: HHClient) -> int:
+    now = datetime.now(timezone.utc)
+    total_processed = 0
+    seen_ids: set[str] = set()
+
+    for page in range(settings.max_pages):
+        try:
+            html_text = await hh.search_vacancies_html(
+                text=settings.search_query,
+                area=settings.area,
+                page=page,
+            )
+        except Exception:
+            logger.exception("page %s: request failed", page)
+            break
+
+        data = _extract_initial_state(html_text)
+        if data is None:
+            logger.warning(
+                "page %s: HH-Lux-InitialState not found "
+                "(captcha or layout change)", page
+            )
+            break
+
+        vacancies_data = _find_vacancies(data)
+        if not vacancies_data:
+            logger.info("page %s: no vacancies, stop pagination", page)
+            break
+
+        unique = [
+            v for v in vacancies_data
+            if str(v.get("vacancyId")) not in seen_ids
+        ]
+        seen_ids.update(str(v.get("vacancyId")) for v in vacancies_data)
+
+        batch = await _upsert_batch(db, unique, now)
+        total_processed += batch
+        await db.flush()
+
+        logger.info(
+            "page %s: %s vacancies (unique new-in-page: %s)",
+            page, len(vacancies_data), batch,
+        )
+
+        if len(vacancies_data) < EXPECTED_PAGE_SIZE:
+            break
+
+        if page < settings.max_pages - 1:
+            await asyncio.sleep(settings.page_delay_seconds)
+
+    return total_processed
